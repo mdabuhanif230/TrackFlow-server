@@ -1,0 +1,7 @@
+node_modules/
+.mongodb-binaries/
+coverage/
+.env*
+!.env.example
+*.log
+.DS_Store

@@ -1,0 +1,31 @@
+{
+  "name": "trackflow-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "TrackFlow Express.js + Mongoose multi-tenant backend API",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "test": "node --test tests/**/*.test.js",
+    "lint": "eslint src tests"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^17.3.1",
+    "express": "^5.2.1",
+    "express-rate-limit": "^8.3.1",
+    "helmet": "^8.1.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.3.3",
+    "morgan": "^1.10.1",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "eslint": "^10.1.0",
+    "mongodb-memory-server": "^11.4.0",
+    "supertest": "^7.2.2"
+  }
+}
