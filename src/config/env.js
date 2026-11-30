@@ -37,6 +37,15 @@ export function loadEnv(overrides = {}) {
 
   const data = parsed.data;
 
+  if (
+    data.MONGODB_URI &&
+    (/<[^>]+>/.test(data.MONGODB_URI) || /@cluster\.mongodb\.net(?:\/|\?|$)/i.test(data.MONGODB_URI))
+  ) {
+    throw new Error(
+      'MONGODB_URI still contains example placeholders. Set a valid MongoDB connection URI in server/.env.local.'
+    );
+  }
+
   if (data.NODE_ENV === 'production') {
     if (!data.MONGODB_URI) {
       throw new Error('MONGODB_URI is required in production.');
