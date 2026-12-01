@@ -11,6 +11,17 @@ async function startServer() {
     const server = http.createServer(app);
     setupGracefulShutdown(server);
 
+    server.on('error', (error) => {
+      if (error.code === 'EADDRINUSE') {
+        logger.error(`Port ${env.PORT} is already in use`, {
+          hint: `Another TrackFlow server instance is already running on port ${env.PORT}. Stop it (close its terminal or run: Get-NetTCPConnection -LocalPort ${env.PORT} | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }) and then start this server again.`,
+        });
+      } else {
+        logger.error('TrackFlow server error', { message: error.message });
+      }
+      process.exit(1);
+    });
+
     server.listen(env.PORT, () => {
       logger.info(`TrackFlow server listening on port ${env.PORT}`, {
         env: env.NODE_ENV,

@@ -76,10 +76,9 @@ export const logout = asyncHandler(async (req, res) => {
   const rawRefreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
   await logoutUser(req.user._id, rawRefreshToken);
 
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    ...getRefreshCookieOptions(),
-    maxAge: undefined,
-  });
+  const clearCookieOptions = getRefreshCookieOptions();
+  delete clearCookieOptions.maxAge;
+  res.clearCookie(REFRESH_COOKIE_NAME, clearCookieOptions);
 
   return sendSuccess(res, {
     statusCode: 200,
@@ -111,10 +110,9 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 export const resetPassword = asyncHandler(async (req, res) => {
   await resetUserPassword(req.body);
 
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    ...getRefreshCookieOptions(),
-    maxAge: undefined,
-  });
+  const clearCookieOptions = getRefreshCookieOptions();
+  delete clearCookieOptions.maxAge;
+  res.clearCookie(REFRESH_COOKIE_NAME, clearCookieOptions);
 
   return sendSuccess(res, {
     statusCode: 200,
@@ -136,10 +134,9 @@ export const verifyEmail = asyncHandler(async (req, res) => {
 export const changePassword = asyncHandler(async (req, res) => {
   await changeUserPassword(req.user._id, req.body);
 
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    ...getRefreshCookieOptions(),
-    maxAge: undefined,
-  });
+  const clearCookieOptions = getRefreshCookieOptions();
+  delete clearCookieOptions.maxAge;
+  res.clearCookie(REFRESH_COOKIE_NAME, clearCookieOptions);
 
   return sendSuccess(res, {
     statusCode: 200,

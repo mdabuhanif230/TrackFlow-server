@@ -13,7 +13,13 @@ export const registerBodySchema = z
     accountType: z.enum(SELF_REGISTER_ROLES).default('normal_customer'),
     name: z.string().trim().min(2, 'Full name is required').max(100),
     email: z.string().trim().email('Enter a valid email address').toLowerCase(),
-    phone: z.string().trim().min(8, 'Enter a valid phone number').max(20).optional().default(''),
+    phone: z
+      .string()
+      .trim()
+      .min(8, 'Enter a valid phone number')
+      .max(20)
+      .optional()
+      .or(z.literal('')),
     companyName: z.string().trim().max(120).optional(),
     companyCode: z
       .string()

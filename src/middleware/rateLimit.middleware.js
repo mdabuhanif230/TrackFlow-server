@@ -45,3 +45,9 @@ export const apiLimiter = createLimiter({
   max: 300,
   message: 'Too many API requests. Please slow down.',
 });
+
+export const trackingLimiter = createLimiter({
+  windowMs: 60 * 1000,
+  max: 60,
+  message: 'Too many tracking requests. Please wait a minute before trying again.',
+});
