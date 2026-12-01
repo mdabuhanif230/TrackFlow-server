@@ -4,6 +4,7 @@ import { User } from '../models/User.model.js';
 import { Branch } from '../models/Branch.model.js';
 import { Vehicle } from '../models/Vehicle.model.js';
 import { Shipment } from '../models/Shipment.model.js';
+import { ACTIVE_TRIP_STATUSES, DeliveryTrip } from '../models/DeliveryTrip.model.js';
 import { AppError } from '../utils/AppError.js';
 import { ROLES } from '../constants/roles.js';
 import {
@@ -13,6 +14,8 @@ import {
 } from '../middleware/tenant.middleware.js';
 import { buildPaginationMeta, buildSearchRegex, parsePagination } from '../utils/pagination.js';
 import { recordActivity } from './activityLog.service.js';
+import { assertUsageLimit } from './subscription.service.js';
+import { emitToCompany } from './realtime.service.js';
 
 async function generateEmployeeCode(companyId) {
   for (let i = 0; i < 10; i += 1) {
@@ -124,17 +127,52 @@ export async function getDeliveryAgentById(agentId, req) {
     throw new AppError('Access denied for this agent profile', 403, [], 'FORBIDDEN');
   }
 
-  const assignedShipments = await Shipment.find({
-    companyId: agent.companyId,
-    assignedAgentId: agent._id,
-  })
-    .select('trackingNumber status serviceType recipient.name recipient.address.city pricing.codAmount createdAt')
-    .sort({ createdAt: -1 })
-    .limit(20);
+  const [assignedShipments, tripHistory] = await Promise.all([
+    Shipment.find({
+      companyId: agent.companyId,
+      assignedAgentId: agent._id,
+    })
+      .select(
+        'trackingNumber status serviceType recipient.name recipient.address.city parcel.weightKg pricing.codAmount deliveryAttemptCount failureReason deliveredAt createdAt'
+      )
+      .sort({ createdAt: -1 })
+      .limit(40),
+    DeliveryTrip.find({
+      companyId: agent.companyId,
+      deliveryAgentId: agent._id,
+    })
+      .select('tripReference status totalWeightKg shipmentIds startedAt completedAt createdAt')
+      .sort({ createdAt: -1 })
+      .limit(20),
+  ]);
+
+  const shipmentJson = assignedShipments.map((s) => s.toJSON());
+  const activeTasks = shipmentJson.filter(
+    (s) => !['Delivered', 'Returned', 'Cancelled', 'Failed'].includes(s.status)
+  );
+  const completedTasks = shipmentJson.filter((s) => s.status === 'Delivered');
+  const failedTasks = shipmentJson.filter((s) => s.status === 'Failed' || s.status === 'Returned');
+
+  const totalDeliveries = Number(agent.metrics?.totalDeliveries || 0);
+  const successfulDeliveries = Number(agent.metrics?.successfulDeliveries || 0);
+  const failedDeliveries = Number(agent.metrics?.failedDeliveries || 0);
+  const successRate =
+    totalDeliveries > 0 ? Math.round((successfulDeliveries / totalDeliveries) * 100) : 0;
 
   return {
     agent: agent.toJSON(),
-    assignedShipments: assignedShipments.map((s) => s.toJSON()),
+    assignedShipments: shipmentJson,
+    activeTasks,
+    completedTasks,
+    failedTasks,
+    tripHistory: tripHistory.map((t) => t.toJSON()),
+    performance: {
+      totalDeliveries,
+      successfulDeliveries,
+      failedDeliveries,
+      successRate,
+      codCashInHand: Number(agent.metrics?.codCashInHand || 0),
+    },
   };
 }
 
@@ -143,6 +181,8 @@ export async function createDeliveryAgent(payload, req) {
   if (!companyId) {
     throw new AppError('Company context is required', 400, [], 'TENANT_REQUIRED');
   }
+
+  await assertUsageLimit(companyId, 'deliveryAgents');
 
   if (req.user.role === ROLES.BRANCH_MANAGER) {
     assertBranchAccess(payload.branchId, req);
@@ -223,8 +263,57 @@ export async function updateDeliveryAgent(agentId, updates, req) {
 
   await validateAgentRefs(agent.companyId, updates);
 
+  if (
+    (updates.vehicleId !== undefined && String(updates.vehicleId || '') !== String(agent.vehicleId || '')) ||
+    (updates.branchId !== undefined && String(updates.branchId) !== String(agent.branchId))
+  ) {
+    const activeTrip = await DeliveryTrip.exists({
+      companyId: agent.companyId,
+      deliveryAgentId: agent._id,
+      status: { $in: ACTIVE_TRIP_STATUSES },
+    });
+    if (activeTrip) {
+      throw new AppError(
+        'Cannot reassign vehicle or branch while agent has an active delivery trip',
+        409,
+        [],
+        'AGENT_CONFLICT'
+      );
+    }
+  }
+
+  const prevVehicleId = agent.vehicleId ? String(agent.vehicleId) : null;
+  const prevBranchId = agent.branchId ? String(agent.branchId) : null;
+  const prevAvailability = agent.availabilityStatus;
+
   Object.assign(agent, updates);
+
+  if (
+    (updates.vehicleId !== undefined && String(updates.vehicleId || '') !== prevVehicleId) ||
+    (updates.branchId !== undefined && String(updates.branchId) !== prevBranchId)
+  ) {
+    agent.assignmentHistory.unshift({
+      vehicleId: agent.vehicleId || null,
+      branchId: agent.branchId || null,
+      assignedAt: new Date(),
+      assignedBy: req.user._id,
+      notes: 'Agent assignment updated',
+    });
+  }
+
   await agent.save();
+
+  if (agent.availabilityStatus !== prevAvailability) {
+    const availPayload = {
+      agentId: String(agent._id),
+      userId: String(agent.userId),
+      previousStatus: prevAvailability,
+      availabilityStatus: agent.availabilityStatus,
+      updatedAt: new Date().toISOString(),
+    };
+    emitToCompany(agent.companyId, 'agent:availability_updated', availPayload);
+    emitToCompany(agent.companyId, 'delivery:agent_updated', availPayload);
+  }
 
   if (updates.vehicleId !== undefined) {
     await Vehicle.updateMany(
@@ -260,11 +349,39 @@ export async function updateDeliveryAgentStatus(agentId, payload, req) {
   }
   assertTenantAccess(agent.companyId, req);
 
+  const prevAvailability = agent.availabilityStatus;
+
   if (payload.isActive !== undefined) agent.isActive = payload.isActive;
   if (payload.availabilityStatus !== undefined) {
+    if (['off_duty', 'suspended'].includes(payload.availabilityStatus)) {
+      const activeTrip = await DeliveryTrip.exists({
+        companyId: agent.companyId,
+        deliveryAgentId: agent._id,
+        status: { $in: ['Started', 'In Progress'] },
+      });
+      if (activeTrip) {
+        throw new AppError(
+          'Cannot set agent off_duty or suspended while on an active trip',
+          409,
+          [],
+          'AGENT_ON_ACTIVE_TRIP'
+        );
+      }
+    }
     agent.availabilityStatus = payload.availabilityStatus;
   }
   await agent.save();
+
+  const availPayload = {
+    agentId: String(agent._id),
+    userId: String(agent.userId),
+    previousStatus: prevAvailability,
+    availabilityStatus: agent.availabilityStatus,
+    isActive: agent.isActive,
+    updatedAt: new Date().toISOString(),
+  };
+  emitToCompany(agent.companyId, 'agent:availability_updated', availPayload);
+  emitToCompany(agent.companyId, 'delivery:agent_updated', availPayload);
 
   await recordActivity({
     companyId: agent.companyId,

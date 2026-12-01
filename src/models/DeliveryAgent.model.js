@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 
 export const AGENT_AVAILABILITY_STATUSES = [
   'available',
+  'assigned',
   'on_delivery',
   'off_duty',
   'suspended',
@@ -82,6 +83,23 @@ const deliveryAgentSchema = new mongoose.Schema(
       successfulDeliveries: { type: Number, default: 0, min: 0 },
       failedDeliveries: { type: Number, default: 0, min: 0 },
       codCashInHand: { type: Number, default: 0, min: 0 },
+    },
+    assignmentHistory: {
+      type: [
+        new mongoose.Schema(
+          {
+            vehicleId: { type: mongoose.Schema.Types.ObjectId, ref: 'Vehicle', default: null },
+            branchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch', default: null },
+            tripId: { type: mongoose.Schema.Types.ObjectId, ref: 'DeliveryTrip', default: null },
+            assignedAt: { type: Date, default: Date.now },
+            unassignedAt: { type: Date, default: null },
+            assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+            notes: { type: String, trim: true, default: '' },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
     },
   },
   {

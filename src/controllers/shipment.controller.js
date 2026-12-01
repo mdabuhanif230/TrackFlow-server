@@ -5,6 +5,7 @@ import {
   createShipment as createShipmentRecord,
   getShipmentById,
   listShipments as listShipmentRecords,
+  reserveShipmentInventory as reserveShipmentInventoryRecord,
   updateShipment as updateShipmentRecord,
   updateShipmentStatus as updateShipmentStatusRecord,
 } from '../services/shipment.service.js';
@@ -60,6 +61,15 @@ export const updateShipmentStatus = asyncHandler(async (req, res) => {
   return sendSuccess(res, {
     statusCode: 200,
     message: 'Shipment status updated successfully',
+    data: result,
+  });
+});
+
+export const reserveShipmentInventory = asyncHandler(async (req, res) => {
+  const result = await reserveShipmentInventoryRecord(req.params.id, req.body, req);
+  return sendSuccess(res, {
+    statusCode: 200,
+    message: 'Inventory reserved for shipment successfully',
     data: result,
   });
 });

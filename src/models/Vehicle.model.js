@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 
 export const VEHICLE_TYPES = ['motorcycle', 'van', 'pickup', 'truck', 'bicycle'];
-export const VEHICLE_STATUSES = ['available', 'on_trip', 'maintenance', 'inactive'];
+export const VEHICLE_STATUSES = ['available', 'assigned', 'on_trip', 'maintenance', 'inactive'];
 
 const maintenanceRecordSchema = new mongoose.Schema(
   {
@@ -63,6 +63,37 @@ const vehicleSchema = new mongoose.Schema(
     },
     maintenanceRecords: {
       type: [maintenanceRecordSchema],
+      default: [],
+    },
+    assignmentHistory: {
+      type: [
+        new mongoose.Schema(
+          {
+            driverId: { type: mongoose.Schema.Types.ObjectId, ref: 'DeliveryAgent', default: null },
+            tripId: { type: mongoose.Schema.Types.ObjectId, ref: 'DeliveryTrip', default: null },
+            assignedAt: { type: Date, default: Date.now },
+            unassignedAt: { type: Date, default: null },
+            assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+            notes: { type: String, trim: true, default: '' },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
+    statusHistory: {
+      type: [
+        new mongoose.Schema(
+          {
+            previousStatus: { type: String, default: '' },
+            status: { type: String, required: true },
+            changedAt: { type: Date, default: Date.now },
+            changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+            reason: { type: String, trim: true, default: '' },
+          },
+          { _id: false }
+        ),
+      ],
       default: [],
     },
     insuranceExpiry: {

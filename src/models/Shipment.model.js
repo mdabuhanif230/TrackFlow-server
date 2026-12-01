@@ -3,6 +3,7 @@ import { addressSchema } from './schemas/address.schema.js';
 import { SHIPMENT_STATUSES } from '../constants/shipmentStatuses.js';
 
 export const SERVICE_TYPES = ['standard', 'express', 'same_day'];
+export const FULFILLMENT_TYPES = ['courier', 'warehouse_fulfillment'];
 export const PAYMENT_MODES = ['prepaid', 'cod', 'credit'];
 export const PAYMENT_STATUSES = [
   'pending',
@@ -150,11 +151,81 @@ const shipmentSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    deliveryAttemptCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    deliveryAttempts: {
+      type: [
+        new mongoose.Schema(
+          {
+            attemptNumber: { type: Number, required: true, min: 1 },
+            status: { type: String, enum: ['delivered', 'failed'], required: true },
+            reason: { type: String, trim: true, default: '' },
+            notes: { type: String, trim: true, default: '' },
+            timestamp: { type: Date, default: Date.now },
+            agentId: { type: mongoose.Schema.Types.ObjectId, ref: 'DeliveryAgent', default: null },
+            actorUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
+    proofOfDelivery: {
+      recipientName: { type: String, trim: true, default: '' },
+      deliveredAt: { type: Date, default: null },
+      signatureDataUrl: { type: String, default: '' },
+      photoFileName: { type: String, default: '' },
+      photoMimeType: { type: String, default: '' },
+      notes: { type: String, trim: true, maxlength: 500, default: '' },
+      recordedByUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    },
     lastKnownLocation: {
       label: { type: String, trim: true, default: '' },
       coordinates: { type: [Number], default: undefined },
+      source: { type: String, trim: true, default: '' },
+      updatedByUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
       isSimulated: { type: Boolean, default: false },
       updatedAt: { type: Date, default: null },
+    },
+    fulfillmentType: {
+      type: String,
+      enum: FULFILLMENT_TYPES,
+      default: 'courier',
+    },
+    inventoryReserved: {
+      type: Boolean,
+      default: false,
+    },
+    inventoryItems: {
+      type: [
+        new mongoose.Schema(
+          {
+            inventoryId: {
+              type: mongoose.Schema.Types.ObjectId,
+              ref: 'Inventory',
+              required: true,
+            },
+            warehouseId: {
+              type: mongoose.Schema.Types.ObjectId,
+              ref: 'Warehouse',
+              required: true,
+            },
+            sku: { type: String, trim: true, uppercase: true, required: true },
+            name: { type: String, trim: true, required: true },
+            quantity: { type: Number, required: true, min: 1 },
+            reservationStatus: {
+              type: String,
+              enum: ['reserved', 'released', 'fulfilled'],
+              default: 'reserved',
+            },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
     },
     notes: {
       type: String,
@@ -176,6 +247,7 @@ const shipmentSchema = new mongoose.Schema(
 
 shipmentSchema.index({ trackingNumber: 1 }, { unique: true });
 shipmentSchema.index({ companyId: 1, status: 1, createdAt: -1 });
+shipmentSchema.index({ companyId: 1, branchId: 1, status: 1, createdAt: -1 });
 shipmentSchema.index({ companyId: 1, customerId: 1, createdAt: -1 });
 shipmentSchema.index({ companyId: 1, assignedAgentId: 1, status: 1 });
 shipmentSchema.index({ companyId: 1, currentWarehouseId: 1, status: 1 });

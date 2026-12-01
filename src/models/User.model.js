@@ -67,6 +67,20 @@ const userSchema = new mongoose.Schema(
         ref: 'Warehouse',
       },
     ],
+    notificationPreferences: {
+      emailEnabled: { type: Boolean, default: true },
+      inAppEnabled: { type: Boolean, default: true },
+      categories: {
+        shipment: { type: Boolean, default: true },
+        delivery: { type: Boolean, default: true },
+        inventory: { type: Boolean, default: true },
+        payment: { type: Boolean, default: true },
+        cod: { type: Boolean, default: true },
+        settlement: { type: Boolean, default: true },
+        subscription: { type: Boolean, default: true },
+        system: { type: Boolean, default: true },
+      },
+    },
     isEmailVerified: {
       type: Boolean,
       default: false,
@@ -78,6 +92,16 @@ const userSchema = new mongoose.Schema(
     lastLogin: {
       type: Date,
       default: null,
+    },
+    failedLoginAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+    lockUntil: {
+      type: Date,
+      default: null,
+      select: false,
     },
     refreshTokenHash: {
       type: String,

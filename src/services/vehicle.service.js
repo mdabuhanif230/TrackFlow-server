@@ -1,6 +1,7 @@
 import { Vehicle } from '../models/Vehicle.model.js';
 import { Branch } from '../models/Branch.model.js';
 import { DeliveryAgent } from '../models/DeliveryAgent.model.js';
+import { ACTIVE_TRIP_STATUSES, DeliveryTrip } from '../models/DeliveryTrip.model.js';
 import { AppError } from '../utils/AppError.js';
 import { ROLES } from '../constants/roles.js';
 import {
@@ -10,6 +11,8 @@ import {
 } from '../middleware/tenant.middleware.js';
 import { buildPaginationMeta, buildSearchRegex, parsePagination } from '../utils/pagination.js';
 import { recordActivity } from './activityLog.service.js';
+import { assertUsageLimit } from './subscription.service.js';
+import { emitToCompany } from './realtime.service.js';
 
 async function validateVehicleRefs(companyId, { branchId, assignedDriverId }) {
   if (branchId) {
@@ -78,6 +81,11 @@ export async function getVehicleById(vehicleId, req) {
       path: 'assignedDriverId',
       select: 'employeeCode phone availabilityStatus userId',
       populate: { path: 'userId', select: 'name email phone' },
+    })
+    .populate({
+      path: 'assignmentHistory.driverId',
+      select: 'employeeCode userId',
+      populate: { path: 'userId', select: 'name' },
     });
 
   if (!vehicle) {
@@ -88,7 +96,47 @@ export async function getVehicleById(vehicleId, req) {
     assertBranchAccess(vehicle.branchId._id || vehicle.branchId, req);
   }
 
-  return vehicle.toJSON();
+  const tripHistory = await DeliveryTrip.find({
+    companyId: vehicle.companyId,
+    vehicleId: vehicle._id,
+  })
+    .select('tripReference status totalWeightKg shipmentIds startedAt completedAt createdAt')
+    .sort({ createdAt: -1 })
+    .limit(20);
+
+  const totalTrips = await DeliveryTrip.countDocuments({
+    companyId: vehicle.companyId,
+    vehicleId: vehicle._id,
+  });
+  const completedTrips = await DeliveryTrip.countDocuments({
+    companyId: vehicle.companyId,
+    vehicleId: vehicle._id,
+    status: 'Completed',
+  });
+  const activeTrips = await DeliveryTrip.countDocuments({
+    companyId: vehicle.companyId,
+    vehicleId: vehicle._id,
+    status: { $in: ACTIVE_TRIP_STATUSES },
+  });
+  const totalWeightCarriedKg = tripHistory
+    .filter((t) => t.status === 'Completed')
+    .reduce((sum, t) => sum + Number(t.totalWeightKg || 0), 0);
+  const maintenanceCostTotal = (vehicle.maintenanceRecords || []).reduce(
+    (sum, m) => sum + Number(m.cost || 0),
+    0
+  );
+
+  return {
+    ...vehicle.toJSON(),
+    tripHistory: tripHistory.map((t) => t.toJSON()),
+    utilization: {
+      totalTrips,
+      completedTrips,
+      activeTrips,
+      totalWeightCarriedKg,
+      maintenanceCostTotal,
+    },
+  };
 }
 
 export async function createVehicle(payload, req) {
@@ -96,6 +144,8 @@ export async function createVehicle(payload, req) {
   if (!companyId) {
     throw new AppError('Company context is required', 400, [], 'TENANT_REQUIRED');
   }
+
+  await assertUsageLimit(companyId, 'vehicles');
 
   if (req.user.role === ROLES.BRANCH_MANAGER && payload.branchId) {
     assertBranchAccess(payload.branchId, req);
@@ -114,10 +164,33 @@ export async function createVehicle(payload, req) {
 
   await validateVehicleRefs(companyId, payload);
 
+  const initialStatus =
+    payload.status || (payload.assignedDriverId ? 'assigned' : 'available');
+
   const vehicle = await Vehicle.create({
     ...payload,
     companyId,
     registrationNumber: regNo,
+    status: initialStatus,
+    assignmentHistory: payload.assignedDriverId
+      ? [
+          {
+            driverId: payload.assignedDriverId,
+            assignedAt: new Date(),
+            assignedBy: req.user._id,
+            notes: 'Initial driver assignment',
+          },
+        ]
+      : [],
+    statusHistory: [
+      {
+        previousStatus: '',
+        status: initialStatus,
+        changedAt: new Date(),
+        changedBy: req.user._id,
+        reason: 'Vehicle registered',
+      },
+    ],
   });
 
   if (payload.assignedDriverId) {
@@ -174,7 +247,67 @@ export async function updateVehicle(vehicleId, updates, req) {
 
   await validateVehicleRefs(vehicle.companyId, updates);
 
+  if (updates.assignedDriverId !== undefined && updates.assignedDriverId !== null) {
+    if (!vehicle.isActive || ['maintenance', 'inactive', 'on_trip'].includes(vehicle.status)) {
+      throw new AppError(
+        `Cannot assign driver when vehicle is '${vehicle.status}'`,
+        409,
+        [],
+        'VEHICLE_UNAVAILABLE'
+      );
+    }
+    const activeTrip = await DeliveryTrip.exists({
+      companyId: vehicle.companyId,
+      vehicleId: vehicle._id,
+      status: { $in: ACTIVE_TRIP_STATUSES },
+    });
+    if (activeTrip) {
+      throw new AppError(
+        'Cannot reassign vehicle while it has an active delivery trip',
+        409,
+        [],
+        'VEHICLE_CONFLICT'
+      );
+    }
+  }
+
+  const prevDriver = vehicle.assignedDriverId ? String(vehicle.assignedDriverId) : null;
+  const prevStatus = vehicle.status;
+
   Object.assign(vehicle, updates);
+
+  if (updates.assignedDriverId !== undefined) {
+    const nextDriver = updates.assignedDriverId ? String(updates.assignedDriverId) : null;
+    if (prevDriver && prevDriver !== nextDriver) {
+      const openEntry = [...(vehicle.assignmentHistory || [])]
+        .reverse()
+        .find((e) => !e.unassignedAt);
+      if (openEntry) openEntry.unassignedAt = new Date();
+    }
+    if (nextDriver && nextDriver !== prevDriver) {
+      vehicle.assignmentHistory.unshift({
+        driverId: updates.assignedDriverId,
+        assignedAt: new Date(),
+        assignedBy: req.user._id,
+      });
+      if (vehicle.status === 'available' && updates.status === undefined) {
+        vehicle.status = 'assigned';
+      }
+    } else if (!nextDriver && vehicle.status === 'assigned' && updates.status === undefined) {
+      vehicle.status = 'available';
+    }
+  }
+
+  if (vehicle.status !== prevStatus) {
+    vehicle.statusHistory.unshift({
+      previousStatus: prevStatus,
+      status: vehicle.status,
+      changedAt: new Date(),
+      changedBy: req.user._id,
+      reason: 'Vehicle updated',
+    });
+  }
+
   await vehicle.save();
 
   if (updates.assignedDriverId !== undefined) {
@@ -211,7 +344,24 @@ export async function updateVehicleStatus(vehicleId, payload, req) {
   }
   assertTenantAccess(vehicle.companyId, req);
 
+  const prevStatus = vehicle.status;
+
   if (payload.status !== undefined) {
+    if (payload.status !== 'on_trip' && prevStatus === 'on_trip') {
+      const activeTrip = await DeliveryTrip.exists({
+        companyId: vehicle.companyId,
+        vehicleId: vehicle._id,
+        status: { $in: ['Started', 'In Progress'] },
+      });
+      if (activeTrip) {
+        throw new AppError(
+          'Cannot change status while vehicle is on an active trip',
+          409,
+          [],
+          'VEHICLE_ON_ACTIVE_TRIP'
+        );
+      }
+    }
     vehicle.status = payload.status;
   }
   if (payload.isActive !== undefined) {
@@ -221,7 +371,26 @@ export async function updateVehicleStatus(vehicleId, payload, req) {
     }
   }
 
+  if (vehicle.status !== prevStatus) {
+    vehicle.statusHistory.unshift({
+      previousStatus: prevStatus,
+      status: vehicle.status,
+      changedAt: new Date(),
+      changedBy: req.user._id,
+      reason: 'Status update',
+    });
+  }
+
   await vehicle.save();
+
+  emitToCompany(vehicle.companyId, 'vehicle:status_updated', {
+    vehicleId: String(vehicle._id),
+    registrationNumber: vehicle.registrationNumber,
+    previousStatus: prevStatus,
+    status: vehicle.status,
+    isActive: vehicle.isActive,
+    updatedAt: new Date().toISOString(),
+  });
 
   await recordActivity({
     companyId: vehicle.companyId,

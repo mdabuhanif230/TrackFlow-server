@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { z } from 'zod';
 import { SHIPMENT_STATUSES } from '../constants/shipmentStatuses.js';
-import { PAYMENT_MODES, SERVICE_TYPES } from '../models/Shipment.model.js';
+import { FULFILLMENT_TYPES, PAYMENT_MODES, SERVICE_TYPES } from '../models/Shipment.model.js';
 
 const objectIdSchema = z
   .string()
@@ -100,6 +100,18 @@ export const createShipmentBodySchema = z
       .strict()
       .optional(),
     estimatedDeliveryAt: z.string().datetime().optional(),
+    fulfillmentType: z.enum(FULFILLMENT_TYPES).default('courier'),
+    inventoryItems: z
+      .array(
+        z
+          .object({
+            inventoryId: objectIdSchema,
+            quantity: z.coerce.number().int().min(1),
+          })
+          .strict()
+      )
+      .max(50)
+      .optional(),
     notes: z.string().trim().max(1000).optional(),
   })
   .strict();
@@ -162,5 +174,22 @@ export const updateShipmentStatusBodySchema = z
     failureReason: z.string().trim().max(300).optional(),
     branchId: objectIdSchema.nullable().optional(),
     warehouseId: objectIdSchema.nullable().optional(),
+  })
+  .strict();
+
+export const reserveShipmentInventoryBodySchema = z
+  .object({
+    warehouseId: objectIdSchema.optional(),
+    items: z
+      .array(
+        z
+          .object({
+            inventoryId: objectIdSchema,
+            quantity: z.coerce.number().int().min(1),
+          })
+          .strict()
+      )
+      .min(1, 'At least one inventory item is required')
+      .max(50),
   })
   .strict();

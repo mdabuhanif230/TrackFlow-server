@@ -4,6 +4,7 @@ import {
   createShipment,
   getShipment,
   listShipments,
+  reserveShipmentInventory,
   updateShipment,
   updateShipmentStatus,
 } from '../controllers/shipment.controller.js';
@@ -16,6 +17,7 @@ import {
   assignShipmentBodySchema,
   createShipmentBodySchema,
   listShipmentsQuerySchema,
+  reserveShipmentInventoryBodySchema,
   shipmentIdParamSchema,
   updateShipmentBodySchema,
   updateShipmentStatusBodySchema,
@@ -79,6 +81,18 @@ router.patch(
   ),
   validate({ params: shipmentIdParamSchema, body: updateShipmentStatusBodySchema }),
   updateShipmentStatus
+);
+
+router.post(
+  '/:id/reserve-inventory',
+  authorizeRoles(
+    ROLES.SUPER_ADMIN,
+    ROLES.COMPANY_ADMIN,
+    ROLES.BRANCH_MANAGER,
+    ROLES.WAREHOUSE_MANAGER
+  ),
+  validate({ params: shipmentIdParamSchema, body: reserveShipmentInventoryBodySchema }),
+  reserveShipmentInventory
 );
 
 export default router;

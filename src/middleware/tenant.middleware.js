@@ -58,7 +58,8 @@ export function buildTenantFilter(req, extraFilter = {}) {
 
 export function assertTenantAccess(resourceCompanyId, req) {
   if (req.isSuperAdmin) return;
-  if (!resourceCompanyId || String(resourceCompanyId) !== String(req.tenantId)) {
+  const resolvedId = resourceCompanyId?._id || resourceCompanyId;
+  if (!resolvedId || String(resolvedId) !== String(req.tenantId)) {
     throw new AppError('Resource not found', 404, [], 'NOT_FOUND');
   }
 }

@@ -5,6 +5,7 @@ import { ROLES } from '../constants/roles.js';
 import { assertTenantAccess, buildTenantFilter } from '../middleware/tenant.middleware.js';
 import { buildPaginationMeta, buildSearchRegex, parsePagination } from '../utils/pagination.js';
 import { recordActivity } from './activityLog.service.js';
+import { assertUsageLimit } from './subscription.service.js';
 
 export async function listUsers(req, query = {}) {
   const { page, limit, skip, sort } = parsePagination(
@@ -67,6 +68,10 @@ export async function createCompanyUser(payload, req) {
   const existing = await User.exists({ email: payload.email.toLowerCase() });
   if (existing) {
     throw new AppError('An account with this email already exists', 409, [], 'DUPLICATE_EMAIL');
+  }
+
+  if (payload.role !== ROLES.SUPER_ADMIN && targetCompanyId) {
+    await assertUsageLimit(targetCompanyId, 'users');
   }
 
   if (payload.assignedBranchIds?.length) {

@@ -12,6 +12,7 @@ import {
 } from '../middleware/tenant.middleware.js';
 import { buildPaginationMeta, buildSearchRegex, parsePagination } from '../utils/pagination.js';
 import { recordActivity } from './activityLog.service.js';
+import { assertUsageLimit } from './subscription.service.js';
 
 async function validateWarehouseRefs(companyId, { branchId, managerId }) {
   if (branchId) {
@@ -114,6 +115,8 @@ export async function createWarehouse(payload, req) {
   if (!companyId) {
     throw new AppError('Company context is required', 400, [], 'TENANT_REQUIRED');
   }
+
+  await assertUsageLimit(companyId, 'warehouses');
 
   const duplicate = await Warehouse.exists({ companyId, code: payload.code.toUpperCase() });
   if (duplicate) {

@@ -48,6 +48,11 @@ const shipmentEventSchema = new mongoose.Schema(
       type: [Number],
       default: undefined,
     },
+    source: {
+      type: String,
+      trim: true,
+      default: 'system',
+    },
     isSimulatedLocation: {
       type: Boolean,
       default: false,

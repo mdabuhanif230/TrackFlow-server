@@ -3,12 +3,14 @@ import app from './app.js';
 import { env } from './config/env.js';
 import { connectDB, setupGracefulShutdown } from './config/db.js';
 import { logger } from './utils/logger.js';
+import { initializeSocketServer } from './socket/index.js';
 
 async function startServer() {
   try {
     await connectDB();
 
     const server = http.createServer(app);
+    initializeSocketServer(server);
     setupGracefulShutdown(server);
 
     server.on('error', (error) => {

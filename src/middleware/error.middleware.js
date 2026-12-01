@@ -1,7 +1,7 @@
 import { env } from '../config/env.js';
 import { AppError } from '../utils/AppError.js';
 import { sendError } from '../utils/apiResponse.js';
-import { logger } from '../utils/logger.js';
+import { reportException } from '../utils/monitoring.js';
 
 export function notFoundHandler(req, _res, next) {
   next(new AppError(`Route not found: ${req.method} ${req.originalUrl}`, 404, [], 'NOT_FOUND'));
@@ -43,11 +43,11 @@ export function errorHandler(err, req, res, _next) {
   }
 
   if (statusCode >= 500) {
-    logger.error('Unhandled server error', {
+    reportException(err, {
+      requestId: req.requestId,
       method: req.method,
       path: req.originalUrl,
       statusCode,
-      errorMessage: err.message,
       ...(env.isProd ? {} : { stack: err.stack }),
     });
     if (env.isProd) {

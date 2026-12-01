@@ -33,6 +33,10 @@ export async function connectDB(uriOverride) {
   await mongoose.connect(targetUri, {
     autoIndex: !env.isProd,
     serverSelectionTimeoutMS: 10000,
+    socketTimeoutMS: 45000,
+    maxPoolSize: env.isProd ? 25 : 10,
+    minPoolSize: env.isProd ? 5 : 1,
+    heartbeatFrequencyMS: 10000,
   });
 
   logger.info('MongoDB connected', {

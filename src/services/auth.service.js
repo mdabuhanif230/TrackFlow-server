@@ -101,14 +101,43 @@ export async function registerUser(payload, meta = {}) {
 }
 
 export async function loginUser({ email, password }, meta = {}) {
-  const user = await User.findOne({ email }).select('+password');
+  const user = await User.findOne({ email }).select('+password +failedLoginAttempts +lockUntil');
   if (!user) {
     throw new AppError('Invalid email or password', 401, [], 'INVALID_CREDENTIALS');
   }
 
+  if (user.lockUntil && user.lockUntil > new Date()) {
+    logger.warn('Blocked login attempt for locked account', {
+      userId: String(user._id),
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(
+      'Account temporarily locked due to too many failed login attempts. Please try again later.',
+      423,
+      [],
+      'ACCOUNT_LOCKED'
+    );
+  }
+
   const isMatch = await user.comparePassword(password);
   if (!isMatch) {
-    logger.warn('Failed login attempt', { email, ipAddress: meta.ipAddress });
+    const attempts = (user.failedLoginAttempts || 0) + 1;
+    const update = { failedLoginAttempts: attempts };
+    if (attempts >= env.MAX_LOGIN_ATTEMPTS) {
+      update.lockUntil = new Date(Date.now() + env.LOGIN_LOCKOUT_MINUTES * 60 * 1000);
+      logger.warn('Account temporarily locked after repeated failed logins', {
+        userId: String(user._id),
+        ipAddress: meta.ipAddress,
+        attempts,
+      });
+    } else {
+      logger.warn('Failed login attempt', {
+        userId: String(user._id),
+        ipAddress: meta.ipAddress,
+        attempts,
+      });
+    }
+    await User.findByIdAndUpdate(user._id, update);
     throw new AppError('Invalid email or password', 401, [], 'INVALID_CREDENTIALS');
   }
 
@@ -125,6 +154,8 @@ export async function loginUser({ email, password }, meta = {}) {
   }
 
   user.lastLogin = new Date();
+  user.failedLoginAttempts = 0;
+  user.lockUntil = null;
   await user.save();
 
   const { accessToken, refreshToken } = await issueSessionTokens(user, meta);

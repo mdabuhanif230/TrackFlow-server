@@ -23,6 +23,15 @@ import { buildPaginationMeta, buildSearchRegex, parsePagination } from '../utils
 import { generateUniqueTrackingNumber } from '../utils/trackingNumber.js';
 import { runInTransaction } from '../utils/transaction.js';
 import { recordActivity } from './activityLog.service.js';
+import { assertUsageLimit } from './subscription.service.js';
+import {
+  commitReservedInventoryOnDelivery,
+  emitPostCommitInventoryUpdates,
+  releaseInventoryForShipment,
+  reserveInventoryForShipment,
+} from './inventory.service.js';
+import { emitToCompany, emitToShipment, emitToTracking } from './realtime.service.js';
+import { notifyCompanyRoles, notifyUsers } from './notification.service.js';
 
 const SERVICE_MULTIPLIERS = {
   standard: 1,
@@ -82,28 +91,37 @@ async function resolveAgentIdForUser(companyId, userId) {
   return agent?._id || null;
 }
 
-async function assertShipmentScope(shipment, req) {
+function extractId(val) {
+  if (!val) return null;
+  return String(val._id || val);
+}
+
+export async function assertShipmentScope(shipment, req) {
   assertTenantAccess(shipment.companyId, req);
 
   if (req.user.role === ROLES.BRANCH_MANAGER) {
     const allowed = (req.user.assignedBranchIds || []).map(String);
-    const hasOrigin = shipment.originBranchId && allowed.includes(String(shipment.originBranchId));
-    const hasDest = shipment.destinationBranchId && allowed.includes(String(shipment.destinationBranchId));
+    const originId = extractId(shipment.originBranchId);
+    const destId = extractId(shipment.destinationBranchId);
+    const hasOrigin = originId && allowed.includes(originId);
+    const hasDest = destId && allowed.includes(destId);
     if (!hasOrigin && !hasDest) {
       throw new AppError('Access denied for this branch shipment', 403, [], 'BRANCH_SCOPE_DENIED');
     }
   }
 
   if (req.user.role === ROLES.WAREHOUSE_MANAGER) {
-    if (!shipment.currentWarehouseId) {
+    const warehouseId = extractId(shipment.currentWarehouseId);
+    if (!warehouseId) {
       throw new AppError('Access denied for this warehouse shipment', 403, [], 'WAREHOUSE_SCOPE_DENIED');
     }
-    assertWarehouseAccess(shipment.currentWarehouseId, req);
+    assertWarehouseAccess(warehouseId, req);
   }
 
   if (req.user.role === ROLES.DELIVERY_AGENT) {
     const agentId = await resolveAgentIdForUser(shipment.companyId, req.user._id);
-    if (!agentId || String(shipment.assignedAgentId) !== String(agentId)) {
+    const assignedId = extractId(shipment.assignedAgentId);
+    if (!agentId || assignedId !== String(agentId)) {
       throw new AppError('Access denied for unassigned shipment', 403, [], 'AGENT_SCOPE_DENIED');
     }
   }
@@ -273,6 +291,8 @@ export async function createShipment(payload, req) {
     throw new AppError('Company context is required', 400, [], 'TENANT_REQUIRED');
   }
 
+  await assertUsageLimit(companyId, 'monthlyShipments');
+
   const company = await Company.findById(companyId);
   if (!company) {
     throw new AppError('Company not found', 404, [], 'NOT_FOUND');
@@ -289,12 +309,33 @@ export async function createShipment(payload, req) {
   const originLabel =
     payload.sender?.address?.city || payload.sender?.address?.area || 'Origin Hub';
 
+  const requestedInventoryItems = Array.isArray(payload.inventoryItems)
+    ? payload.inventoryItems
+    : [];
+  const isWarehouseFulfillment =
+    payload.fulfillmentType === 'warehouse_fulfillment' || requestedInventoryItems.length > 0;
+
+  if (isWarehouseFulfillment && requestedInventoryItems.length > 0 && !payload.currentWarehouseId) {
+    throw new AppError(
+      'currentWarehouseId is required when reserving inventory for a shipment',
+      400,
+      [],
+      'WAREHOUSE_REQUIRED'
+    );
+  }
+
+  let reservedEntries = [];
+
   const createdId = await runInTransaction(async (session) => {
     const createOpts = session ? { session } : {};
+    const shipmentPayload = { ...payload };
+    delete shipmentPayload.inventoryItems;
+
     const [shipment] = await Shipment.create(
       [
         {
-          ...payload,
+          ...shipmentPayload,
+          fulfillmentType: isWarehouseFulfillment ? 'warehouse_fulfillment' : 'courier',
           companyId,
           trackingNumber,
           createdByUserId: req.user._id,
@@ -309,6 +350,27 @@ export async function createShipment(payload, req) {
       ],
       createOpts
     );
+
+    if (isWarehouseFulfillment && requestedInventoryItems.length > 0) {
+      reservedEntries = await reserveInventoryForShipment({
+        companyId,
+        warehouseId: payload.currentWarehouseId,
+        items: requestedInventoryItems,
+        shipment,
+        actorUserId: req.user._id,
+        session,
+      });
+      shipment.inventoryItems = reservedEntries.map((entry) => ({
+        inventoryId: entry.inventoryId,
+        warehouseId: entry.warehouseId,
+        sku: entry.sku,
+        name: entry.name,
+        quantity: entry.quantity,
+        reservationStatus: 'reserved',
+      }));
+      shipment.inventoryReserved = true;
+      await shipment.save(createOpts);
+    }
 
     await ShipmentEvent.create(
       [
@@ -345,6 +407,10 @@ export async function createShipment(payload, req) {
 
     return shipment._id;
   });
+
+  if (reservedEntries.length > 0) {
+    await emitPostCommitInventoryUpdates(companyId, reservedEntries, req.user._id);
+  }
 
   return getShipmentById(createdId, req);
 }
@@ -475,6 +541,129 @@ export async function assignShipment(shipmentId, assignments, req) {
     metadata: assignments,
   });
 
+  const assignPayload = {
+    shipmentId: String(shipment._id),
+    trackingNumber: shipment.trackingNumber,
+    assignedAgentId: shipment.assignedAgentId ? String(shipment.assignedAgentId) : null,
+    assignedVehicleId: shipment.assignedVehicleId ? String(shipment.assignedVehicleId) : null,
+    currentWarehouseId: shipment.currentWarehouseId ? String(shipment.currentWarehouseId) : null,
+    updatedAt: new Date().toISOString(),
+  };
+
+  emitToCompany(shipment.companyId, 'shipment:assigned', assignPayload);
+  emitToShipment(shipment._id, 'shipment:assigned', assignPayload);
+
+  if (assignments.assignedAgentId) {
+    const agent = await DeliveryAgent.findById(assignments.assignedAgentId).select('userId availabilityStatus');
+    if (agent) {
+      emitToCompany(shipment.companyId, 'delivery:agent_updated', {
+        agentId: String(agent._id),
+        userId: String(agent.userId),
+        availabilityStatus: agent.availabilityStatus,
+        assignedShipmentId: String(shipment._id),
+      });
+
+      await notifyUsers({
+        companyId: shipment.companyId,
+        userIds: [agent.userId],
+        type: 'delivery_assigned',
+        title: `New shipment assigned: ${shipment.trackingNumber}`,
+        message: `You have been assigned to shipment ${shipment.trackingNumber} (${shipment.recipient?.address?.city || 'Destination'}).`,
+        severity: 'info',
+        resourceType: 'Shipment',
+        resourceId: shipment._id,
+        dedupKey: `delivery_assigned:${shipment._id}:${agent._id}`,
+        metadata: { trackingNumber: shipment.trackingNumber },
+      });
+    }
+  }
+
+  return getShipmentById(shipment._id, req);
+}
+
+export async function reserveShipmentInventory(shipmentId, payload, req) {
+  const shipment = await Shipment.findById(shipmentId);
+  if (!shipment) {
+    throw new AppError('Shipment not found', 404, [], 'NOT_FOUND');
+  }
+
+  await assertShipmentScope(shipment, req);
+
+  if (TERMINAL_SHIPMENT_STATUSES.includes(shipment.status)) {
+    throw new AppError(
+      `Cannot reserve inventory for a ${shipment.status} shipment`,
+      409,
+      [],
+      'SHIPMENT_TERMINAL_STATE'
+    );
+  }
+
+  if (shipment.inventoryReserved) {
+    throw new AppError(
+      'Inventory has already been reserved for this shipment',
+      409,
+      [],
+      'DUPLICATE_RESERVATION'
+    );
+  }
+
+  const warehouseId = payload.warehouseId || shipment.currentWarehouseId;
+  if (!warehouseId) {
+    throw new AppError(
+      'Warehouse ID is required to reserve inventory',
+      400,
+      [],
+      'WAREHOUSE_REQUIRED'
+    );
+  }
+
+  await validateTenantReferences(shipment.companyId, { currentWarehouseId: warehouseId });
+
+  let reservedEntries = [];
+  await runInTransaction(async (session) => {
+    reservedEntries = await reserveInventoryForShipment({
+      companyId: shipment.companyId,
+      warehouseId,
+      items: payload.items,
+      shipment,
+      actorUserId: req.user._id,
+      session,
+    });
+
+    shipment.fulfillmentType = 'warehouse_fulfillment';
+    shipment.currentWarehouseId = warehouseId;
+    shipment.inventoryReserved = true;
+    shipment.inventoryItems = reservedEntries.map((entry) => ({
+      inventoryId: entry.inventoryId,
+      warehouseId: entry.warehouseId,
+      sku: entry.sku,
+      name: entry.name,
+      quantity: entry.quantity,
+      reservationStatus: 'reserved',
+    }));
+
+    await shipment.save(session ? { session } : {});
+
+    await recordActivity(
+      {
+        companyId: shipment.companyId,
+        actorUserId: req.user._id,
+        actorRole: req.user.role,
+        action: 'shipment.reserve_inventory',
+        resourceType: 'Shipment',
+        resourceId: shipment._id,
+        req,
+        metadata: {
+          trackingNumber: shipment.trackingNumber,
+          warehouseId: String(warehouseId),
+          itemCount: reservedEntries.length,
+        },
+      },
+      session
+    );
+  });
+
+  await emitPostCommitInventoryUpdates(shipment.companyId, reservedEntries, req.user._id);
   return getShipmentById(shipment._id, req);
 }
 
@@ -540,6 +729,8 @@ export async function updateShipmentStatus(shipmentId, payload, req) {
     shipment.recipient?.address?.city ||
     'Operations Hub';
 
+  let postCommitInventoryEntries = [];
+
   await runInTransaction(async (session) => {
     shipment.status = nextStatus;
     if (nextStatus === 'Delivered') {
@@ -556,6 +747,28 @@ export async function updateShipmentStatus(shipmentId, payload, req) {
       label: locationLabel,
       updatedAt: new Date(),
     };
+
+    if (
+      shipment.inventoryReserved &&
+      ['Cancelled', 'Returned'].includes(nextStatus)
+    ) {
+      postCommitInventoryEntries = await releaseInventoryForShipment({
+        companyId: shipment.companyId,
+        shipment,
+        actorUserId: req.user._id,
+        reason: `Shipment ${nextStatus}`,
+        session,
+      });
+      shipment.inventoryReserved = false;
+    } else if (shipment.inventoryReserved && nextStatus === 'Delivered') {
+      postCommitInventoryEntries = await commitReservedInventoryOnDelivery({
+        companyId: shipment.companyId,
+        shipment,
+        actorUserId: req.user._id,
+        session,
+      });
+      shipment.inventoryReserved = false;
+    }
 
     await shipment.save(session ? { session } : {});
 
@@ -595,6 +808,46 @@ export async function updateShipmentStatus(shipmentId, payload, req) {
       },
       session
     );
+  });
+
+  if (postCommitInventoryEntries.length > 0) {
+    await emitPostCommitInventoryUpdates(
+      shipment.companyId,
+      postCommitInventoryEntries,
+      req.user._id
+    );
+  }
+
+  const statusPayload = {
+    shipmentId: String(shipment._id),
+    trackingNumber: shipment.trackingNumber,
+    previousStatus,
+    status: nextStatus,
+    locationLabel,
+    updatedAt: new Date().toISOString(),
+  };
+
+  emitToCompany(shipment.companyId, 'shipment:status_updated', statusPayload);
+  emitToShipment(shipment._id, 'shipment:status_updated', statusPayload);
+  emitToTracking(shipment.trackingNumber, 'shipment:status_updated', statusPayload);
+
+  await notifyCompanyRoles({
+    companyId: shipment.companyId,
+    roles: [ROLES.COMPANY_ADMIN, ROLES.BRANCH_MANAGER],
+    branchId: shipment.originBranchId || shipment.destinationBranchId,
+    excludeUserId: req.user._id,
+    type: 'shipment_status',
+    title: `Shipment ${shipment.trackingNumber}: ${nextStatus}`,
+    message: `Status changed from ${previousStatus} to ${nextStatus} (${locationLabel}).`,
+    severity: nextStatus === 'Failed' || nextStatus === 'Cancelled' ? 'warning' : 'info',
+    resourceType: 'Shipment',
+    resourceId: shipment._id,
+    dedupKey: `shipment_status:${shipment._id}:${previousStatus}:${nextStatus}`,
+    metadata: {
+      trackingNumber: shipment.trackingNumber,
+      previousStatus,
+      nextStatus,
+    },
   });
 
   return getShipmentById(shipment._id, req);

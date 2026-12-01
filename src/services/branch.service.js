@@ -10,6 +10,7 @@ import {
 } from '../middleware/tenant.middleware.js';
 import { buildPaginationMeta, buildSearchRegex, parsePagination } from '../utils/pagination.js';
 import { recordActivity } from './activityLog.service.js';
+import { assertUsageLimit } from './subscription.service.js';
 
 async function validateCompanyUsers(companyId, userIds) {
   const uniqueIds = [...new Set(userIds.filter(Boolean).map(String))];
@@ -107,6 +108,8 @@ export async function createBranch(payload, req) {
   if (!companyId) {
     throw new AppError('Company context is required to create a branch', 400, [], 'TENANT_REQUIRED');
   }
+
+  await assertUsageLimit(companyId, 'branches');
 
   const existing = await Branch.exists({ companyId, code: payload.code.toUpperCase() });
   if (existing) {
